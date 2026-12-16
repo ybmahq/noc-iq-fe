@@ -1,13 +1,17 @@
-"use client";
+'use client';
 
-import { ErrorState } from "@/components/shared/ErrorState";
+import { ErrorState } from '@/components/shared/ErrorState';
 
-export default function Error({ error }: { error: any }) {
+export default function Error({
+  error,
+}: {
+  error: Error & { correlationId?: string };
+}) {
   return (
     <div className="p-6">
       <ErrorState
         error={{
-          message: error?.message || "Unexpected error",
+          message: error?.message || 'Unexpected error',
           correlationId: error?.correlationId,
         }}
       />

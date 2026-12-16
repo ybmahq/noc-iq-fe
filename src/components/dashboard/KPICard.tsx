@@ -1,45 +1,58 @@
-import React from "react";
-import type { KPIConfidence } from "@/services/analytics";
+import React from 'react';
+import type { KPIConfidence } from '@/services/analytics';
+
+import MetricDefinitionTip from './MetricDefinitionTip';
 
 interface KPICardProps {
   title: string;
   value: string | number;
   subtitle?: string;
-  highlight?: "green" | "red" | "blue" | "yellow";
+  highlight?: 'green' | 'red' | 'blue' | 'yellow';
   confidence?: KPIConfidence;
   onClick?: () => void;
   actionLabel?: string;
+  /** Precise definition of how the metric is computed (#1017). */
+  definition?: string;
 }
 
 const highlightMap: Record<string, string> = {
-  green: "border-green-500 bg-green-50",
-  red: "border-red-500 bg-red-50",
-  blue: "border-blue-500 bg-blue-50",
-  yellow: "border-yellow-500 bg-yellow-50",
+  green: 'border-green-500 bg-green-50',
+  red: 'border-red-500 bg-red-50',
+  blue: 'border-blue-500 bg-blue-50',
+  yellow: 'border-yellow-500 bg-yellow-50',
 };
 
 const valueColorMap: Record<string, string> = {
-  green: "text-green-700",
-  red: "text-red-700",
-  blue: "text-blue-700",
-  yellow: "text-yellow-700",
+  green: 'text-green-700',
+  red: 'text-red-700',
+  blue: 'text-blue-700',
+  yellow: 'text-yellow-700',
 };
 
 const KPICard: React.FC<KPICardProps> = ({
   title,
   value,
   subtitle,
-  highlight = "blue",
+  highlight = 'blue',
   confidence,
   onClick,
   actionLabel,
+  definition,
 }) => {
-  const interactive = typeof onClick === "function";
+  const interactive = typeof onClick === 'function';
 
   return (
     <div
-      className={`rounded-xl border-l-4 shadow-sm ${highlightMap[highlight]} ${interactive ? "transition-transform hover:-translate-y-0.5" : ""}`}
+      className={`relative rounded-xl border-l-4 shadow-sm ${highlightMap[highlight]} ${interactive ? 'transition-transform hover:-translate-y-0.5' : ''}`}
     >
+      {/* #1017: rendered as a sibling of the interactive region (not nested
+          inside the card's button) so the placed affordance stays valid HTML
+          and remains independently keyboard-focusable. */}
+      {definition ? (
+        <span className="absolute right-3 top-3 z-10">
+          <MetricDefinitionTip title={title} definition={definition} />
+        </span>
+      ) : null}
       {interactive ? (
         <button
           type="button"
@@ -53,7 +66,7 @@ const KPICard: React.FC<KPICardProps> = ({
               <div className="flex flex-col items-end gap-0.5">
                 <span
                   className={`text-xs font-medium ${
-                    confidence.isSparse ? "text-amber-500" : "text-gray-400"
+                    confidence.isSparse ? 'text-amber-500' : 'text-gray-400'
                   }`}
                   title={confidence.warning}
                 >
@@ -81,7 +94,7 @@ const KPICard: React.FC<KPICardProps> = ({
               <div className="flex flex-col items-end gap-0.5">
                 <span
                   className={`text-xs font-medium ${
-                    confidence.isSparse ? "text-amber-500" : "text-gray-400"
+                    confidence.isSparse ? 'text-amber-500' : 'text-gray-400'
                   }`}
                   title={confidence.warning}
                 >

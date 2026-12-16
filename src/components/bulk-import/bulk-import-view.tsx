@@ -1,26 +1,55 @@
-"use client";
+'use client';
 
-import { toast } from "sonner";
-import Link from "next/link";
-import { useRef, useState, useCallback, useId } from "react";
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useMemo, useRef, useState, useCallback, useId } from 'react';
 
-import { bulkImportOutages } from "@/services/bulkImportService";
+import { bulkImportOutages, downloadImportErrorsCSV } from '@/services/bulkImportService';
 import type {
   BulkImportResult,
   ImportValidationError,
-} from "@/types/bulkImport";
+} from '@/types/bulkImport';
+
+import {
+  ColumnMapper,
+  applyColumnMapping,
+  autoDetectMapping,
+  missingRequiredFields,
+  type ColumnFieldSpec,
+  type ColumnMapping,
+} from './ColumnMapper';
+import { ACCEPTED_EXTENSIONS, DropZone, validateImportFile } from './DropZone';
+import { detectDuplicateRows, DuplicateDetector } from './DuplicateDetector';
+import { ImportProgress, type ImportProgressState } from './ImportProgress';
+import { ImportSummaryModal } from './ImportSummaryModal';
+import { buildImportSummary } from '@/lib/importSummary';
+import { SampleDownload } from './SampleDownload';
+import { ValidationPreview } from './ValidationPreview';
+import { TimezoneSelector } from './TimezoneSelector';
+import {
+  ImportHistoryDrawer,
+  type ImportHistoryJob,
+} from './ImportHistoryDrawer';
+import type { SourceTimezone } from '@/lib/timezoneConvert';
+import {
+  convertRowTimestampsToUtc,
+  convertTimestampToUtc,
+} from '@/lib/timezoneConvert';
+import { parseCsvSync } from '@/lib/csvParseClient';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-const ACCEPTED_TYPES = ["text/csv", "application/json"] as const;
-const ACCEPTED_EXTENSIONS = [".csv", ".json"] as const;
 const MAX_PREVIEW_ROWS = 100;
-const MAX_FILE_SIZE_MB = 5;
-const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 
-const REQUIRED_FIELDS = ["service_id", "start_time", "end_time"] as const;
+const REQUIRED_FIELDS = ['service_id', 'start_time', 'end_time'] as const;
+
+/** Schema the wizard maps incoming columns onto (mirrors REQUIRED_FIELDS). */
+const SCHEMA_FIELDS: ColumnFieldSpec[] = [
+  { id: 'service_id', label: 'Service ID', required: true },
+  { id: 'start_time', label: 'Start Time', required: true },
+  { id: 'end_time', label: 'End Time', required: true },
+];
 
 type AcceptedExtension = (typeof ACCEPTED_EXTENSIONS)[number];
-type AcceptedMimeType = (typeof ACCEPTED_TYPES)[number];
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 interface PreviewState {
@@ -31,18 +60,7 @@ interface PreviewState {
   totalRows: number; // Added: track total for "showing X of Y" messaging
 }
 
-interface FileValidationResult {
-  valid: boolean;
-  error?: string;
-}
-
-type UploadStatus =
-  | "idle"
-  | "validating"
-  | "uploading"
-  | "success"
-  | "error"
-  | "cancelled";
+type UploadStatus = 'idle' | 'uploading' | 'success' | 'error' | 'cancelled';
 
 // ─── CSV Parsing ─────────────────────────────────────────────────────────────
 interface ParsedCSV {
@@ -64,7 +82,7 @@ function parseCSV(text: string): ParsedCSV {
   // Robust CSV parsing: handles quoted fields containing commas
   const parseLine = (line: string): string[] => {
     const result: string[] = [];
-    let current = "";
+    let current = '';
     let inQuotes = false;
 
     for (let i = 0; i < line.length; i++) {
@@ -78,9 +96,9 @@ function parseCSV(text: string): ParsedCSV {
         } else {
           inQuotes = !inQuotes;
         }
-      } else if (char === "," && !inQuotes) {
+      } else if (char === ',' && !inQuotes) {
         result.push(current.trim());
-        current = "";
+        current = '';
       } else {
         current += char;
       }
@@ -89,7 +107,7 @@ function parseCSV(text: string): ParsedCSV {
     return result;
   };
 
-  const headers = parseLine(lines[0]).map((h) => h.replace(/^"|"$/g, ""));
+  const headers = parseLine(lines[0]).map((h) => h.replace(/^"|"$/g, ''));
   const allRows = lines.slice(1).map(parseLine);
 
   return {
@@ -100,22 +118,30 @@ function parseCSV(text: string): ParsedCSV {
 }
 
 // ─── Validation ──────────────────────────────────────────────────────────────
-function isValidDate(dateString: string): boolean {
-  const d = new Date(dateString);
-  return d instanceof Date && !isNaN(d.getTime());
+function parseTimestamp(
+  dateString: string,
+  sourceTimezone: SourceTimezone
+): Date | null {
+  try {
+    const date = new Date(convertTimestampToUtc(dateString, sourceTimezone));
+    return Number.isNaN(date.getTime()) ? null : date;
+  } catch {
+    return null;
+  }
 }
 
 function validateCSV(
   headers: string[],
   rows: string[][],
+  sourceTimezone: SourceTimezone
 ): ImportValidationError[] {
   const errors: ImportValidationError[] = [];
 
   const missing = REQUIRED_FIELDS.filter((f) => !headers.includes(f));
   if (missing.length > 0) {
     errors.push({
-      message: `Missing required columns: ${missing.join(", ")}`,
-      field: missing.join(", "),
+      message: `Missing required columns: ${missing.join(', ')}`,
+      field: missing.join(', '),
     });
   }
 
@@ -131,14 +157,14 @@ function validateCSV(
     REQUIRED_FIELDS.forEach((field) => {
       const colIndex = headers.indexOf(field);
       if (colIndex !== -1) {
-        if (!row[colIndex] || row[colIndex].trim() === "") {
+        if (!row[colIndex] || row[colIndex].trim() === '') {
           errors.push({
             row: i + 2,
             field,
             message: `Required field "${field}" is empty`,
           });
-        } else if (field === "start_time" || field === "end_time") {
-          if (!isValidDate(row[colIndex])) {
+        } else if (field === 'start_time' || field === 'end_time') {
+          if (!parseTimestamp(row[colIndex], sourceTimezone)) {
             errors.push({
               row: i + 2,
               field,
@@ -150,23 +176,22 @@ function validateCSV(
     });
 
     // Check if end_time is after start_time
-    const startTimeIndex = headers.indexOf("start_time");
-    const endTimeIndex = headers.indexOf("end_time");
-    if (
-      startTimeIndex !== -1 &&
-      endTimeIndex !== -1 &&
-      row[startTimeIndex] &&
-      row[endTimeIndex] &&
-      isValidDate(row[startTimeIndex]) &&
-      isValidDate(row[endTimeIndex])
-    ) {
-      const startTime = new Date(row[startTimeIndex]);
-      const endTime = new Date(row[endTimeIndex]);
+    const startTimeIndex = headers.indexOf('start_time');
+    const endTimeIndex = headers.indexOf('end_time');
+    const startTime =
+      startTimeIndex !== -1
+        ? parseTimestamp(row[startTimeIndex], sourceTimezone)
+        : null;
+    const endTime =
+      endTimeIndex !== -1
+        ? parseTimestamp(row[endTimeIndex], sourceTimezone)
+        : null;
+    if (startTime && endTime) {
       if (startTime >= endTime) {
         errors.push({
           row: i + 2,
-          field: "end_time",
-          message: "End time must be after start time",
+          field: 'end_time',
+          message: 'End time must be after start time',
         });
       }
     }
@@ -188,25 +213,25 @@ function validateJSON(text: string): {
     const message =
       e instanceof SyntaxError
         ? `Invalid JSON: ${e.message}`
-        : "Invalid JSON: could not parse file.";
+        : 'Invalid JSON: could not parse file.';
     errors.push({ message });
     return { errors };
   }
 
   if (!Array.isArray(parsed)) {
-    errors.push({ message: "JSON must be an array of outage records." });
+    errors.push({ message: 'JSON must be an array of outage records.' });
     return { errors };
   }
 
   if (parsed.length === 0) {
-    errors.push({ message: "JSON array is empty." });
+    errors.push({ message: 'JSON array is empty.' });
     return { errors };
   }
 
   const records = parsed as Record<string, unknown>[];
 
   records.slice(0, MAX_PREVIEW_ROWS).forEach((item, i) => {
-    if (item === null || typeof item !== "object") {
+    if (item === null || typeof item !== 'object') {
       errors.push({
         row: i + 1,
         message: `Item ${i + 1} is not a valid object`,
@@ -215,7 +240,7 @@ function validateJSON(text: string): {
     }
 
     REQUIRED_FIELDS.forEach((field) => {
-      if (item[field] == null || item[field] === "") {
+      if (item[field] == null || item[field] === '') {
         errors.push({
           row: i + 1,
           field,
@@ -228,49 +253,95 @@ function validateJSON(text: string): {
   return { errors, parsed: records };
 }
 
-// ─── Preview Builder ─────────────────────────────────────────────────────────
-async function buildPreview(file: File): Promise<PreviewState> {
+// ─── Parsing ─────────────────────────────────────────────────────────────────
+
+/**
+ * Raw parse result kept in component state, so a column mapping change never
+ * has to re-read the file from disk.
+ */
+interface ParsedFile {
+  kind: 'csv' | 'json';
+  headers: string[];
+  rows: string[][];
+  totalRows: number;
+  /** Format level errors (malformed JSON, non-object items, ...). */
+  errors: ImportValidationError[];
+}
+
+async function parseImportFile(file: File): Promise<ParsedFile> {
   const text = await file.text();
   const ext = file.name
-    .slice(file.name.lastIndexOf("."))
+    .slice(file.name.lastIndexOf('.'))
     .toLowerCase() as AcceptedExtension;
 
-  if (ext === ".csv" || file.type === "text/csv") {
+  if (ext === '.csv' || file.type === 'text/csv') {
     const { headers, rows, totalRows } = parseCSV(text);
-    const errors = validateCSV(headers, rows);
-    const warnings: ImportValidationError[] = [];
-
-    if (totalRows === 0 && errors.length === 0) {
-      warnings.push({ message: "File has a header row but no data rows." });
-    } else if (totalRows > MAX_PREVIEW_ROWS) {
-      warnings.push({
-        message: `Showing ${MAX_PREVIEW_ROWS} of ${totalRows} total rows.`,
-      });
-    }
-
-    return { headers, rows, errors, warnings, totalRows };
+    return { kind: 'csv', headers, rows, totalRows, errors: [] };
   }
 
-  // JSON
   const { errors, parsed } = validateJSON(text);
 
   if (errors.length > 0 || !parsed) {
-    return { headers: [], rows: [], errors, warnings: [], totalRows: 0 };
+    return { kind: 'json', headers: [], rows: [], totalRows: 0, errors };
   }
 
   const headers = parsed.length > 0 ? Object.keys(parsed[0]) : [];
   const rows = parsed
     .slice(0, MAX_PREVIEW_ROWS)
-    .map((r) => headers.map((h) => String(r[h] ?? "")));
+    .map((r) => headers.map((h) => String(r[h] ?? '')));
 
+  return {
+    kind: 'json',
+    headers,
+    rows,
+    totalRows: parsed.length,
+    errors,
+  };
+}
+
+// ─── Preview Builder ─────────────────────────────────────────────────────────
+
+/**
+ * Pure projection of a parsed file onto the preview state. The column mapping
+ * is applied before validation, which is what lets a CSV with non-standard
+ * headers (e.g. `Start Time`) satisfy `validateCSV`. JSON records are already
+ * keyed by the schema field names, so they skip both the mapping and the
+ * CSV-specific validation.
+ */
+function buildPreview(
+  parsed: ParsedFile,
+  mapping: ColumnMapping,
+  sourceTimezone: SourceTimezone
+): PreviewState {
+  const isCsv = parsed.kind === 'csv';
+  const mapped = isCsv
+    ? applyColumnMapping(parsed.headers, parsed.rows, mapping)
+    : { headers: parsed.headers, rows: parsed.rows };
+
+  const errors = isCsv
+    ? validateCSV(mapped.headers, mapped.rows, sourceTimezone)
+    : parsed.errors;
   const warnings: ImportValidationError[] = [];
-  if (parsed.length > MAX_PREVIEW_ROWS) {
+
+  if (isCsv && parsed.totalRows === 0 && errors.length === 0) {
+    warnings.push({ message: 'File has a header row but no data rows.' });
+  }
+
+  if (parsed.totalRows > MAX_PREVIEW_ROWS) {
+    const unit = isCsv ? 'rows' : 'records';
+
     warnings.push({
-      message: `Showing ${MAX_PREVIEW_ROWS} of ${parsed.length} total records.`,
+      message: `Showing ${MAX_PREVIEW_ROWS} of ${parsed.totalRows} total ${unit}.`,
     });
   }
 
-  return { headers, rows, errors, warnings, totalRows: parsed.length };
+  return {
+    headers: mapped.headers,
+    rows: mapped.rows,
+    errors,
+    warnings,
+    totalRows: parsed.totalRows,
+  };
 }
 
 // ─── Components ──────────────────────────────────────────────────────────────
@@ -281,15 +352,15 @@ function Alert({
   children,
   onDismiss,
 }: {
-  type: "error" | "warning" | "success";
+  type: 'error' | 'warning' | 'success';
   title?: string;
   children: React.ReactNode;
   onDismiss?: () => void;
 }) {
   const styles = {
-    error: "border-red-200 bg-red-50 text-red-700",
-    warning: "border-yellow-200 bg-yellow-50 text-yellow-700",
-    success: "border-green-200 bg-green-50 text-green-700",
+    error: 'border-red-200 bg-red-50 text-red-700',
+    warning: 'border-yellow-200 bg-yellow-50 text-yellow-700',
+    success: 'border-green-200 bg-green-50 text-green-700',
   };
 
   const icon = {
@@ -349,7 +420,7 @@ function Alert({
         {icon[type]}
         <div className="flex-1">
           {title && <p className="text-sm font-semibold">{title}</p>}
-          <div className={title ? "mt-0.5" : ""}>{children}</div>
+          <div className={title ? 'mt-0.5' : ''}>{children}</div>
         </div>
         {onDismiss && (
           <button
@@ -393,268 +464,267 @@ function ValidationList({ errors }: { errors: ImportValidationError[] }) {
   );
 }
 
-function ValidationTable({
-  headers,
-  rows,
-  errors,
-}: {
-  headers: string[];
-  rows: string[][];
-  errors: ImportValidationError[];
-}) {
-  const getCellError = (rowIndex: number, field: string) => {
-    return errors.find((e) => e.row === rowIndex + 2 && e.field === field)
-      ?.message;
-  };
-
-  return (
-    <div className="overflow-x-auto rounded-lg border border-gray-200 bg-white">
-      <table className="min-w-full divide-y divide-gray-200 text-sm">
-        <thead className="bg-gray-50">
-          <tr>
-            <th className="px-4 py-2 text-left font-semibold text-gray-600">
-              Row
-            </th>
-            {headers.map((h) => (
-              <th
-                key={h}
-                className="px-4 py-2 text-left font-semibold text-gray-600"
-              >
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-gray-200">
-          {rows.map((row, i) => {
-            const hasRowError = errors.some((e) => e.row === i + 2);
-            return (
-              <tr key={`row-${i}`} className={hasRowError ? "bg-red-50" : ""}>
-                <td className="px-4 py-2 text-gray-500">{i + 2}</td>
-                {headers.map((h, j) => {
-                  const cellError = getCellError(i, h);
-                  return (
-                    <td
-                      key={`${h}-${j}`}
-                      className={`px-4 py-2 ${
-                        cellError ? "relative bg-red-100" : "text-gray-700"
-                      }`}
-                      title={cellError}
-                    >
-                      {cellError && (
-                        <div className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-red-500" />
-                      )}
-                      {row[j]}
-                    </td>
-                  );
-                })}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 // ─── Main Component ──────────────────────────────────────────────────────────
 export default function BulkImportView() {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const router = useRouter();
   const abortRef = useRef<AbortController | null>(null);
-  const dropZoneRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<PreviewState | null>(null);
-  const [status, setStatus] = useState<UploadStatus>("idle");
+  const [parsed, setParsed] = useState<ParsedFile | null>(null);
+  const [mapping, setMapping] = useState<ColumnMapping>({});
+  const [mappingConfirmed, setMappingConfirmed] = useState(false);
+  const [status, setStatus] = useState<UploadStatus>('idle');
   const [progress, setProgress] = useState(0);
   const [result, setResult] = useState<BulkImportResult | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [showValidationTable, setShowValidationTable] = useState(false);
+  const [excludeDuplicates, setExcludeDuplicates] = useState(true);
+  const [importProgress, setImportProgress] = useState<ImportProgressState>({
+    phase: 'idle',
+    percent: 0,
+    processed: 0,
+    total: 0,
+  });
+  const [sourceTimezone, setSourceTimezone] = useState<SourceTimezone>('UTC');
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [importHistory, setImportHistory] = useState<ImportHistoryJob[]>([]);
+  // Closes #632: the completion modal is dismissed independently of the
+  // on-page result card, which stays as the persistent record of the import.
+  const [importSummaryOpen, setImportSummaryOpen] = useState(false);
 
   const id = useId();
   const fileInputId = `file-input-${id}`;
 
-  // ─── File Validation ───────────────────────────────────────────────────────
-  const validateFile = useCallback((nextFile: File): FileValidationResult => {
-    const extension = nextFile.name
-      .slice(nextFile.name.lastIndexOf("."))
-      .toLowerCase() as AcceptedExtension;
-    const isAcceptedType =
-      ACCEPTED_EXTENSIONS.includes(extension) ||
-      ACCEPTED_TYPES.includes(nextFile.type as AcceptedMimeType);
+  // ─── Derived State ─────────────────────────────────────────────────────────
+  // Inline cell edits are layered on top of the derived preview rather than
+  // written back into `parsed`: writing them back would re-apply the column
+  // mapping on the next render and mangle rows that are already mapped.
+  const [previewEdits, setPreviewEdits] = useState<{
+    rows?: string[][];
+    errors?: ImportValidationError[];
+  }>({});
 
-    if (!isAcceptedType) {
-      return {
-        valid: false,
-        error: `Invalid file type. Accepted formats: ${ACCEPTED_EXTENSIONS.join(", ")}`,
-      };
-    }
+  const preview = useMemo(() => {
+    if (!parsed) return null;
+    const derived = buildPreview(parsed, mapping, sourceTimezone);
+    return {
+      ...derived,
+      rows: previewEdits.rows ?? derived.rows,
+      errors: previewEdits.errors ?? derived.errors,
+    };
+  }, [parsed, mapping, previewEdits, sourceTimezone]);
 
-    if (nextFile.size > MAX_FILE_SIZE_BYTES) {
-      return {
-        valid: false,
-        error: `File too large. Maximum size: ${MAX_FILE_SIZE_MB}MB`,
-      };
-    }
-
-    if (nextFile.size === 0) {
-      return { valid: false, error: "File is empty." };
-    }
-
-    return { valid: true };
-  }, []);
+  const missingFields = useMemo(
+    () => missingRequiredFields(SCHEMA_FIELDS, mapping),
+    [mapping]
+  );
 
   // ─── File Handling ─────────────────────────────────────────────────────────
-  const handleFile = useCallback(
-    async (nextFile: File) => {
-      const validation = validateFile(nextFile);
-      if (!validation.valid) {
-        setFileError(validation.error ?? "Invalid file");
-        toast.error(validation.error ?? "Invalid file"); // Added toast
-        setFile(null);
-        setPreview(null);
-        return;
-      }
+  const handleFile = useCallback(async (nextFile: File) => {
+    // Defence in depth: DropZone already validated, but the file could be
+    // handed over by another entry point later on.
+    const check = validateImportFile(nextFile);
+    if (!check.ok) {
+      setFileError(check.message);
+      setFile(null);
+      setParsed(null);
+      return;
+    }
 
-      setFileError(null);
-      setFile(nextFile);
-      setResult(null);
-      setSubmitError(null);
-      setStatus("validating");
+    setFileError(null);
+    setFile(nextFile);
+    setResult(null);
+    setSubmitError(null);
+    setStatus('idle');
+    setMappingConfirmed(false);
+    setMapping({});
 
-      try {
-        const p = await buildPreview(nextFile);
-        setPreview(p);
-        setStatus(p.errors.length > 0 ? "error" : "idle");
-      } catch (err) {
-        setFileError("Failed to read file. Please check the file format.");
-        setStatus("error");
-      }
-    },
-    [validateFile],
+    try {
+      const next = await parseImportFile(nextFile);
+      setParsed(next);
+      setPreviewEdits({});
+      setMapping(autoDetectMapping(next.headers, SCHEMA_FIELDS));
+    } catch (err) {
+      setFileError('Failed to read file. Please check the file format.');
+      // Drop the file as well: without a parse there is nothing to preview
+      // and the upload must stay blocked until a new file is picked.
+      setFile(null);
+      setParsed(null);
+    }
+  }, []);
+
+  const handleMappingChange = useCallback((next: ColumnMapping) => {
+    setMapping(next);
+  }, []);
+
+  const handleMappingContinue = useCallback(() => {
+    setMappingConfirmed(true);
+  }, []);
+
+  // ─── Drop Zone plumbing ────────────────────────────────────────────────────
+  const handleFileSelected = useCallback(
+    (nextFile: File) => void handleFile(nextFile),
+    [handleFile]
   );
 
-  const handleInputChange = useCallback(
-    (event: React.ChangeEvent<HTMLInputElement>) => {
-      const nextFile = event.target.files?.[0];
-      if (nextFile) void handleFile(nextFile);
-      // Reset input so same file can be selected again if needed
-      event.target.value = "";
-    },
-    [handleFile],
-  );
-
-  // ─── Drag & Drop ───────────────────────────────────────────────────────────
-  const handleDragOver = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      setDragging(true);
-    },
-    [],
-  );
-
-  const handleDragLeave = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      // Only set dragging false if leaving the dropzone, not entering a child
-      if (
-        dropZoneRef.current &&
-        !dropZoneRef.current.contains(event.relatedTarget as Node)
-      ) {
-        setDragging(false);
-      }
-    },
-    [],
-  );
-
-  const handleDrop = useCallback(
-    (event: React.DragEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-      setDragging(false);
-
-      const files = event.dataTransfer.files;
-      if (files.length > 1) {
-        setFileError("Please upload only one file at a time.");
-        toast.error("Multiple files selected", {
-          description: "You can only import one file at a time.",
-        });
-        return;
-      }
-
-      const nextFile = files?.[0];
-      if (nextFile) void handleFile(nextFile);
-    },
-    [handleFile],
-  );
+  /** Rebuild a CSV File excluding duplicate rows when the option is enabled (#631). */
+  const buildUploadFile = useCallback(async (): Promise<File | null> => {
+    if (!file || !parsed || parsed.kind !== 'csv') return file;
+    const fullCsv = parseCsvSync(await file.text());
+    const mapped = applyColumnMapping(fullCsv.headers, fullCsv.rows, mapping);
+    const detection = excludeDuplicates
+      ? detectDuplicateRows(mapped.headers, mapped.rows)
+      : null;
+    const escape = (cell: string) => {
+      if (/[",\n\r]/.test(cell)) return `"${cell.replace(/"/g, '""')}"`;
+      return cell;
+    };
+    const kept = mapped.rows
+      .filter((_, index) => !detection?.excludedRowIndexes.has(index))
+      .map((row) =>
+        Object.fromEntries(mapped.headers.map((header, index) => [header, row[index] ?? '']))
+      );
+    const converted = convertRowTimestampsToUtc(
+      kept,
+      ['start_time', 'end_time'].filter((field) =>
+        mapped.headers.includes(field)
+      ),
+      sourceTimezone
+    );
+    const lines = [
+      mapped.headers.map(escape).join(','),
+      ...converted.map((row) =>
+        mapped.headers.map((header) => escape(row[header] ?? '')).join(',')
+      ),
+    ];
+    const blob = new Blob([lines.join('\n') + '\n'], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    return new File([blob], file.name, { type: file.type || 'text/csv' });
+  }, [file, parsed, mapping, excludeDuplicates, sourceTimezone]);
 
   // ─── Submit ────────────────────────────────────────────────────────────────
   const handleSubmit = useCallback(async () => {
     if (!file || (preview && preview.errors.length > 0)) return;
 
+    const totalRows = preview?.totalRows ?? 0;
     const controller = new AbortController();
     abortRef.current = controller;
-    setStatus("uploading");
+    setStatus('uploading');
     setProgress(0);
     setSubmitError(null);
     setResult(null);
+    setImportProgress({
+      phase: 'uploading',
+      percent: 0,
+      processed: 0,
+      total: totalRows,
+    });
 
     try {
-      const response = await bulkImportOutages(file, {
+      const uploadFile = (await buildUploadFile()) ?? file;
+      const response = await bulkImportOutages(uploadFile, {
         signal: controller.signal,
-        onProgress: setProgress,
+        onProgress: (pct) => {
+          setProgress(pct);
+          const processed =
+            totalRows > 0 ? Math.round((pct / 100) * totalRows) : 0;
+          setImportProgress({
+            phase: pct >= 100 ? 'processing' : 'uploading',
+            percent: pct,
+            processed,
+            total: totalRows,
+          });
+        },
       });
 
       setResult(response);
+      setImportProgress({
+        phase: response.errors.length > 0 ? 'error' : 'success',
+        percent: 100,
+        processed: totalRows,
+        total: totalRows,
+        summary: {
+          total: totalRows,
+          imported: response.imported,
+          failed: response.errors.length,
+          skipped: response.skipped,
+        },
+      });
       setFile(null);
-      setPreview(null);
-      setStatus("success");
-
-      if (inputRef.current) inputRef.current.value = "";
+      setParsed(null);
+      setStatus('success');
+      setImportSummaryOpen(true);
     } catch (err: unknown) {
       if (
-        (err as { name?: string }).name === "CanceledError" ||
-        (err as { name?: string }).name === "AbortError"
+        (err as { name?: string }).name === 'CanceledError' ||
+        (err as { name?: string }).name === 'AbortError'
       ) {
-        setStatus("cancelled");
+        setStatus('cancelled');
+        setImportProgress((s) => ({ ...s, phase: 'cancelled' }));
       } else if (err instanceof Error) {
-        setSubmitError(err.message || "Upload failed. Please try again.");
-        setStatus("error");
+        setSubmitError(err.message || 'Upload failed. Please try again.');
+        setStatus('error');
+        setImportProgress((s) => ({ ...s, phase: 'error' }));
       } else {
-        setSubmitError("Upload failed. Please try again.");
-        setStatus("error");
+        setSubmitError('Upload failed. Please try again.');
+        setStatus('error');
+        setImportProgress((s) => ({ ...s, phase: 'error' }));
       }
     } finally {
       abortRef.current = null;
-      if (status !== "cancelled") {
+      if (status !== 'cancelled') {
         setProgress(0);
       }
     }
-  }, [file, preview, status]);
+  }, [file, preview, status, buildUploadFile]);
 
   const handleCancel = useCallback(() => {
     abortRef.current?.abort();
-    setStatus("cancelled");
+    setStatus('cancelled');
     setProgress(0);
+    setImportProgress((s) => ({ ...s, phase: 'cancelled' }));
   }, []);
 
   const handleReset = useCallback(() => {
     setFile(null);
     setFileError(null);
-    setPreview(null);
+    setParsed(null);
+    setPreviewEdits({});
+    setMapping({});
+    setMappingConfirmed(false);
     setResult(null);
     setSubmitError(null);
-    setStatus("idle");
+    setStatus('idle');
     setProgress(0);
-    if (inputRef.current) inputRef.current.value = "";
+    setExcludeDuplicates(true);
+    setImportSummaryOpen(false);
+    setImportProgress({ phase: 'idle', percent: 0, processed: 0, total: 0 });
+    if (inputRef.current) inputRef.current.value = '';
   }, []);
 
   const hasBlockingErrors = (preview?.errors.length ?? 0) > 0;
-  const isProcessing = status === "uploading" || status === "validating";
+  const isUploading = status === 'uploading';
+  const isParsing = file !== null && parsed === null;
+  const isProcessing = isUploading || isParsing;
+  const isCsv = parsed?.kind === 'csv';
+  const sampleTimestamps = useMemo(() => {
+    if (!preview) return [];
+    const indexes = ['start_time', 'end_time']
+      .map((field) => preview.headers.indexOf(field))
+      .filter((index) => index >= 0);
+    return preview.rows
+      .slice(0, 3)
+      .flatMap((row) => indexes.map((index) => row[index] ?? ''))
+      .filter(Boolean);
+  }, [preview]);
+  const showColumnMapper =
+    isCsv && (!mappingConfirmed || missingFields.length > 0);
+  const showMappingSummary =
+    isCsv && mappingConfirmed && missingFields.length === 0;
 
   return (
     <div className="mx-auto max-w-2xl space-y-6 p-6">
@@ -672,69 +742,44 @@ export default function BulkImportView() {
           </Link>
         </div>
         <p className="text-sm text-gray-500">
-          Upload a{" "}
-          <code className="rounded bg-gray-100 px-1 py-0.5 text-xs">.csv</code>{" "}
-          or{" "}
-          <code className="rounded bg-gray-100 px-1 py-0.5 text-xs">.json</code>{" "}
+          Upload a{' '}
+          <code className="rounded bg-gray-100 px-1 py-0.5 text-xs">.csv</code>{' '}
+          or{' '}
+          <code className="rounded bg-gray-100 px-1 py-0.5 text-xs">.json</code>{' '}
           file to create outages in one pass.
         </p>
-      </div>
-
-      {/* Drop Zone */}
-      <div
-        ref={dropZoneRef}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        onClick={() => inputRef.current?.click()}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            inputRef.current?.click();
-          }
-        }}
-        role="button"
-        tabIndex={0}
-        aria-label="File upload dropzone. Click or press Enter to browse files."
-        className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-10 transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 ${
-          dragging
-            ? "border-blue-500 bg-blue-100"
-            : "border-gray-300 bg-gray-50 hover:border-blue-300 hover:bg-blue-50"
-        } ${isProcessing ? "opacity-50 cursor-not-allowed pointer-events-none" : ""}`}
-      >
-        <svg
-          className="mb-3 h-10 w-10 text-gray-400"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={1.5}
-            d="M4 16v1a2 2 0 002 2h12a2 2 0 002-2v-1M12 12V4m0 0L8 8m4-4l4 4"
-          />
-        </svg>
-        <p className="text-sm font-medium text-gray-600">
-          Drag and drop or{" "}
-          <span className="text-blue-600 underline">browse</span>
-        </p>
-        <p className="mt-1 text-xs text-gray-400">
-          Accepted formats: {ACCEPTED_EXTENSIONS.join(", ")} (max{" "}
-          {MAX_FILE_SIZE_MB}MB)
-        </p>
-        <input
-          ref={inputRef}
-          id={fileInputId}
-          type="file"
-          accept={ACCEPTED_EXTENSIONS.join(",")}
-          className="hidden"
-          onChange={handleInputChange}
-          aria-label="Choose file"
-          disabled={isProcessing}
+        <div className="pt-1 flex flex-wrap items-center gap-3">
+          <SampleDownload />
+          <button
+            type="button"
+            className="text-sm text-blue-600 hover:underline"
+            onClick={() => setHistoryOpen(true)}
+          >
+            Import history
+          </button>
+        </div>
+        <TimezoneSelector
+          value={sourceTimezone}
+          onChange={(timezone) => {
+            setSourceTimezone(timezone);
+            setPreviewEdits({});
+          }}
+          sampleTimestamps={sampleTimestamps}
         />
       </div>
+
+      <ImportHistoryDrawer
+        isOpen={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        jobs={importHistory}
+      />
+
+      {/* Drop Zone */}
+      <DropZone
+        onFileSelected={handleFileSelected}
+        onError={setFileError}
+        disabled={isProcessing}
+      />
 
       {/* File Error */}
       {fileError && (
@@ -789,44 +834,90 @@ export default function BulkImportView() {
         </div>
       )}
 
+      {/* Column Mapping Wizard */}
+      {showColumnMapper && parsed && (
+        <ColumnMapper
+          headers={parsed.headers}
+          fields={SCHEMA_FIELDS}
+          mapping={mapping}
+          onMappingChange={handleMappingChange}
+          onContinue={handleMappingContinue}
+        />
+      )}
+
+      {/* Column Mapping (confirmed) */}
+      {showMappingSummary && (
+        <div className="flex items-center justify-between rounded-lg border bg-white px-4 py-3">
+          <p className="text-xs text-gray-500">
+            Column mapping confirmed for{' '}
+            {SCHEMA_FIELDS.length - missingFields.length} of{' '}
+            {SCHEMA_FIELDS.length} columns
+          </p>
+          <button
+            type="button"
+            onClick={() => setMappingConfirmed(false)}
+            className="text-xs font-medium text-blue-600 hover:underline focus:outline-none focus:ring-2 focus:ring-blue-500 rounded px-1"
+          >
+            Change mapping
+          </button>
+        </div>
+      )}
+
       {/* Validation & Preview */}
       {preview && !result && (
         <div className="space-y-3">
           {/* Errors */}
           {preview.errors.length > 0 && (
             <Alert type="error">
-              <div className="flex items-center justify-between">
-                <p className="font-semibold">
-                  {preview.errors.length} validation error
-                  {preview.errors.length > 1 ? "s" : ""} found
-                </p>
-                <button
-                  onClick={() => setShowValidationTable(!showValidationTable)}
-                  className="text-xs font-medium text-blue-600 hover:underline"
-                >
-                  {showValidationTable ? "Show as list" : "Show in table"}
-                </button>
-              </div>
-              <div className="mt-2">
-                {showValidationTable ? (
-                  <p className="text-xs text-gray-600">
-                    Invalid rows and cells are highlighted below. Hover over a
-                    cell for details.
-                  </p>
-                ) : (
-                  <ValidationList errors={preview.errors} />
-                )}
+              <p className="font-semibold">
+                {preview.errors.length} validation error
+                {preview.errors.length > 1 ? 's' : ''} found
+              </p>
+              {/* Issue #1009: download the failed rows so they can be fixed and re-imported. */}
+              <button
+                type="button"
+                onClick={() => downloadImportErrorsCSV(preview.errors)}
+                className="mt-1 text-xs text-blue-600 hover:underline focus:outline-none focus:ring-2 focus:ring-blue-500 rounded px-1"
+                data-testid="download-validation-errors"
+              >
+                Download errors (CSV)
+              </button>
+              <div className="mt-2 max-h-48 overflow-y-auto">
+                <ValidationList errors={preview.errors} />
               </div>
             </Alert>
           )}
 
-          {/* Table */}
-          {showValidationTable && (
-            <ValidationTable
-              headers={preview.headers}
-              rows={preview.rows}
-              errors={preview.errors}
-            />
+          {/* Table + inline edit (issue #628) + duplicate detection (issue #631) */}
+          {preview.rows.length > 0 && (
+            <div className="space-y-3">
+              <DuplicateDetector
+                headers={preview.headers}
+                rows={preview.rows}
+                excludeDuplicates={excludeDuplicates}
+                onExcludeDuplicatesChange={setExcludeDuplicates}
+              />
+              {(showValidationTable || preview.errors.length > 0) && (
+                <ValidationPreview
+                  headers={preview.headers}
+                  rows={preview.rows}
+                  errors={preview.errors}
+                  sourceTimezone={sourceTimezone}
+                  excludedRowIndexes={
+                    excludeDuplicates
+                      ? detectDuplicateRows(preview.headers, preview.rows)
+                          .excludedRowIndexes
+                      : undefined
+                  }
+                  onRowsChange={(rows) =>
+                    setPreviewEdits((prev) => ({ ...prev, rows }))
+                  }
+                  onErrorsChange={(errors) =>
+                    setPreviewEdits((prev) => ({ ...prev, errors }))
+                  }
+                />
+              )}
+            </div>
           )}
 
           {/* Warnings */}
@@ -841,78 +932,12 @@ export default function BulkImportView() {
               </ul>
             </Alert>
           )}
-
-          {/* Preview Table */}
-          {preview.headers.length > 0 && preview.rows.length > 0 && (
-            <div className="overflow-hidden rounded-lg border bg-white shadow-sm">
-              <div className="border-b px-4 py-2 flex items-center justify-between bg-gray-50">
-                <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-                  Preview
-                </p>
-                <p className="text-xs text-gray-400">
-                  {preview.totalRows > MAX_PREVIEW_ROWS
-                    ? `Showing ${preview.rows.length} of ${preview.totalRows} rows`
-                    : `${preview.rows.length} row${preview.rows.length > 1 ? "s" : ""}`}
-                </p>
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-gray-50">
-                    <tr>
-                      {preview.headers.map((h) => (
-                        <th
-                          key={h}
-                          className={`px-3 py-2 text-left font-semibold text-gray-600 ${
-                            REQUIRED_FIELDS.includes(
-                              h as (typeof REQUIRED_FIELDS)[number],
-                            )
-                              ? "text-blue-700"
-                              : ""
-                          }`}
-                          title={
-                            REQUIRED_FIELDS.includes(
-                              h as (typeof REQUIRED_FIELDS)[number],
-                            )
-                              ? "Required field"
-                              : undefined
-                          }
-                        >
-                          {h}
-                          {REQUIRED_FIELDS.includes(
-                            h as (typeof REQUIRED_FIELDS)[number],
-                          ) && <span className="ml-0.5 text-blue-500">*</span>}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {preview.rows.map((row, i) => (
-                      <tr
-                        key={i}
-                        className="border-t hover:bg-gray-50 transition-colors"
-                      >
-                        {row.map((cell, j) => (
-                          <td
-                            key={j}
-                            className="px-3 py-2 text-gray-700 max-w-[200px] truncate"
-                            title={cell}
-                          >
-                            {cell}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
       {/* Actions */}
       <div className="space-y-2">
-        {status === "uploading" ? (
+        {isUploading ? (
           <>
             <div
               className="w-full rounded-full bg-gray-200 h-2 overflow-hidden"
@@ -941,10 +966,15 @@ export default function BulkImportView() {
         ) : (
           <button
             onClick={() => void handleSubmit()}
-            disabled={!file || hasBlockingErrors || isProcessing}
+            disabled={
+              !file ||
+              hasBlockingErrors ||
+              missingFields.length > 0 ||
+              isProcessing
+            }
             className="w-full rounded-lg bg-blue-600 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-blue-600"
           >
-            {status === "validating" ? "Validating..." : "Upload File"}
+            Upload File
           </button>
         )}
       </div>
@@ -954,6 +984,17 @@ export default function BulkImportView() {
         <Alert type="error" onDismiss={() => setSubmitError(null)}>
           {submitError}
         </Alert>
+      )}
+
+      {/* Closes #632: notify the operator as soon as the import finishes. */}
+      {result && (
+        <ImportSummaryModal
+          open={importSummaryOpen}
+          summary={buildImportSummary(result)}
+          errors={result.errors}
+          onClose={() => setImportSummaryOpen(false)}
+          onViewOutages={() => router.push('/outages')}
+        />
       )}
 
       {/* Success Result */}
@@ -1006,35 +1047,10 @@ export default function BulkImportView() {
               <div className="mb-2 flex items-center justify-between">
                 <p className="text-sm font-semibold text-red-600">
                   {result.errors.length} validation error
-                  {result.errors.length > 1 ? "s" : ""}
+                  {result.errors.length > 1 ? 's' : ''}
                 </p>
                 <button
-                  onClick={() => {
-                    const rows = [
-                      ["row", "field", "message"],
-                      ...result.errors.map((e) => [
-                        e.row != null ? String(e.row) : "",
-                        e.field ?? "",
-                        e.message,
-                      ]),
-                    ];
-                    const csv = rows
-                      .map((r) =>
-                        r.map((c) => `"${c.replace(/"/g, '""')}"`).join(","),
-                      )
-                      .join("\n");
-                    const blob = new Blob([csv], {
-                      type: "text/csv;charset=utf-8;",
-                    });
-                    const url = URL.createObjectURL(blob);
-                    const a = document.createElement("a");
-                    a.href = url;
-                    a.download = `import-errors-${new Date().toISOString().slice(0, 10)}.csv`;
-                    document.body.appendChild(a);
-                    a.click();
-                    document.body.removeChild(a);
-                    URL.revokeObjectURL(url);
-                  }}
+                  onClick={() => downloadImportErrorsCSV(result.errors)}
                   className="text-xs text-blue-600 hover:underline focus:outline-none focus:ring-2 focus:ring-blue-500 rounded px-1"
                 >
                   Download report
